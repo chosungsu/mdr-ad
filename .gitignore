@@ -1,0 +1,6 @@
+# Data files (proprietary sensor data)
+data/*.csv
+
+# Python cache
+__pycache__/
+*.pyc
