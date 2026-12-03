@@ -1,242 +1,180 @@
-import argparse
+"""MDRAD experiment runner (paper Section 3).
+
+    python main.py                         # 5 seeds, train + evaluate
+    python main.py --seeds 0 --epochs 20   # quick run
+    python main.py --eval-only true        # re-evaluate saved checkpoints
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
 import os
+import pickle
+import random
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from data.dataset import SensorSequenceDataset
+from baselines.rule_threshold import rule_score
+from config import Config, parse_config
+from data.dataset import AnchorDataset, all_anchors, train_anchors, val_anchors, windows
+from data.preprocess import (SEG_TRAIN, GroupRobustScaler, correlation_adjacency,
+                             load_pump_csv)
+from evaluation.plots import plot_runs
+from evaluation.protocol import evaluate_alarms
+from model.heads import Discriminator
 from model.mdrad import MDRAD
-from model.mscvae import MSCVAE
-from model.tcad import TCAD
-from train import train_mdrad, train_mscvae, train_tcad
-from eval import evaluate_mdrad, evaluate_mscvae, evaluate_tcad
-from utils.viz import plot_anomaly_scores, plot_early_detection
+from model.stat_branch import StatBranch
+from scoring.scorer import DeepScorer, anchor_outputs, combine, smooth_and_threshold
+from training.trainer import train_mdrad
 
 
-def _default_data_path() -> str:
-    return "data/sensor_data_rms2_fixed.csv"
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
-def build_model(model_type: str, args, input_dim: int):
-    if model_type == "mdrad":
-        return MDRAD(
-            seq_len=args.seq_len,
-            input_dim=input_dim,
-            d_model=args.d_model,
-            transformer_layers=args.transformer_layers,
-            nhead=args.nhead,
-        )
-    elif model_type == "mscvae":
-        return MSCVAE(
-            dim=input_dim,
-            latent_dim=args.latent_dim,
-            lstm_hidden=args.lstm_hidden,
-        )
-    elif model_type == "tcad":
-        return TCAD(
-            seq_len=args.seq_len,
-            input_dim=input_dim,
-            d_model=args.d_model,
-            transformer_layers=args.transformer_layers,
-            nhead=args.nhead,
-        )
-    raise ValueError(f"Unknown model type: {model_type}")
+def build_model(cfg: Config, D: int, adj: np.ndarray | None):
+    adj_t = None if adj is None else torch.from_numpy(adj)
+    model = MDRAD(T=cfg.window, D=D, hidden=cfg.hidden, attn_heads=cfg.attn_heads, adj=adj_t,
+                  mem_slots=cfg.mem_slots, mem_temperature=cfg.mem_temperature,
+                  vae_latent=cfg.vae_latent, head_hidden=cfg.head_hidden, dropout=cfg.dropout)
+    return model, Discriminator(cfg.window, D)
 
 
-def get_model_config(model_type: str, args, input_dim: int) -> dict:
-    base = {
-        "model_type": model_type,
-        "input_dim": input_dim,
-    }
-    if model_type == "mdrad":
-        base.update({
-            "seq_len": args.seq_len,
-            "d_model": args.d_model,
-            "transformer_layers": args.transformer_layers,
-            "nhead": args.nhead,
-            "alpha_corr": args.alpha_corr,
-            "beta_disc": args.beta_disc,
-        })
-    elif model_type == "mscvae":
-        base.update({
-            "latent_dim": args.latent_dim,
-            "lstm_hidden": args.lstm_hidden,
-        })
-    elif model_type == "tcad":
-        base.update({
-            "seq_len": args.seq_len,
-            "d_model": args.d_model,
-            "transformer_layers": args.transformer_layers,
-            "nhead": args.nhead,
-        })
-    return base
+def _fmt(v, nd=3):
+    return "-" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else str(v))
 
 
-def load_model_from_checkpoint(model_type: str, checkpoint: dict, device: torch.device):
-    if model_type == "mdrad":
-        model = MDRAD(
-            seq_len=checkpoint.get("seq_len", 50),
-            input_dim=checkpoint.get("input_dim", 16),
-            d_model=checkpoint.get("d_model", 128),
-            transformer_layers=checkpoint.get("transformer_layers", 3),
-            nhead=checkpoint.get("nhead", 4),
-        ).to(device)
-    elif model_type == "mscvae":
-        model = MSCVAE(
-            dim=checkpoint.get("input_dim", 16),
-            latent_dim=checkpoint.get("latent_dim", 64),
-            lstm_hidden=checkpoint.get("lstm_hidden", 64),
-        ).to(device)
-    elif model_type == "tcad":
-        model = TCAD(
-            seq_len=checkpoint.get("seq_len", 50),
-            input_dim=checkpoint.get("input_dim", 16),
-            d_model=checkpoint.get("d_model", 128),
-            transformer_layers=checkpoint.get("transformer_layers", 3),
-            nhead=checkpoint.get("nhead", 4),
-        ).to(device)
+def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
+    T = cfg.window
+    set_seed(seed)
+    out_dir = os.path.join(cfg.out_dir, f"seed{seed}")
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(cfg.ckpt_dir, exist_ok=True)
+    ckpt_path = os.path.join(cfg.ckpt_dir, f"mdrad_seed{seed}.pt")
+    stat_path = os.path.join(cfg.ckpt_dir, f"stat_seed{seed}.pkl")
+
+    tr_a, va_a, all_a = train_anchors(data, T), val_anchors(data, T), all_anchors(data, T)
+    print(f"[seed {seed}] anchors: train={len(tr_a)} val={len(va_a)} all={len(all_a)}")
+
+    model, disc = build_model(cfg, data.n_channels, adj)
+    model, disc = model.to(device), disc.to(device)
+
+    if cfg.eval_only:
+        with open(stat_path, "rb") as fh:
+            stat = pickle.load(fh)
+        ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        disc.load_state_dict(ck["disc"])
+        train_info = ck.get("train_info", {})
     else:
-        raise ValueError(f"Unknown model type: {model_type}")
-    model.load_state_dict(checkpoint["model_state_dict"])
-    return model
+        # ---- 3.5 statistical branch (also the distillation target) ----
+        stat = StatBranch(cfg.if_trees, cfg.if_max_samples, cfg.ocsvm_nu, seed).fit(windows(xbar, tr_a, T))
+        s_tr = stat.score(windows(xbar, tr_a, T))
+        s_va = stat.score(windows(xbar, va_a, T))
+        train_loader = DataLoader(AnchorDataset(data, xbar, tr_a, T, s_tr), batch_size=cfg.batch_size,
+                                  shuffle=True, drop_last=len(tr_a) > cfg.batch_size)
+        val_loader = DataLoader(AnchorDataset(data, xbar, va_a, T, s_va), batch_size=256)
+        # ---- 3.6-3.7 deep branch ----
+        train_info = train_mdrad(model, disc, train_loader, val_loader, cfg, device)
+        torch.save({"model": model.state_dict(), "disc": disc.state_dict(),
+                    "config": dataclasses.asdict(cfg), "adj": adj,
+                    "train_info": {k: v for k, v in train_info.items() if k != "history"}}, ckpt_path)
+        with open(stat_path, "wb") as fh:
+            pickle.dump(stat, fh)
+        with open(os.path.join(out_dir, "train_history.json"), "w") as fh:
+            json.dump(train_info["history"], fh, indent=1)
+
+    # ---- 3.8 scoring ----
+    outputs = anchor_outputs(model, data, xbar, all_a, T, device)
+    times, s_deep, _, i_cur = DeepScorer(cfg.deep_scale).fit_transform(data, xbar, T, outputs, all_a)
+    w_all = windows(xbar, all_a, T)
+    s_if_a, s_oc_a = stat.components(w_all)
+    s_if, s_oc = s_if_a[i_cur], s_oc_a[i_cur]
+    s_stat = 0.5 * (s_if + s_oc)
+
+    candidates = {f"mdrad_a{a:g}": combine(s_stat, s_deep, a) for a in cfg.alpha_sweep}
+    candidates.update({"rule_threshold": rule_score(xbar, times), "iforest": s_if, "ocsvm": s_oc})
+
+    results = {}
+    for name, score in candidates.items():
+        sm, thr = smooth_and_threshold(score, times, data, cfg.smooth, cfg.threshold_q)
+        results[name] = evaluate_alarms(times, sm, thr, data, cfg.label_last, cfg.degradation_window,
+                                        cfg.alarm_persist)
+        if name == f"mdrad_a{cfg.alpha:g}" or name == "rule_threshold":
+            plot_runs(times, sm, thr, data, results[name], f"{name} — seed {seed}",
+                      os.path.join(out_dir, f"{name}_runs.png"))
+    np.savez(os.path.join(out_dir, "scores.npz"), times=times, s_stat=s_stat, s_deep=s_deep,
+             s_if=s_if, s_ocsvm=s_oc, rule=candidates["rule_threshold"])
+    results["_train"] = {k: v for k, v in train_info.items() if k != "history"}
+    with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
+        json.dump(results, fh, indent=1)
+
+    print(f"[seed {seed}] {'method':<16}{'recall':>8}{'runs':>7}{'lead(min)':>11}{'FAR':>8}")
+    for name, r in results.items():
+        if name.startswith("_"):
+            continue
+        print(f"[seed {seed}] {name:<16}{_fmt(r['recall_label_points']):>8}"
+              f"{r['runs_detected']:>4}/{r['runs_total']}{_fmt(r['mean_lead_time_min'], 1):>11}"
+              f"{_fmt(r['far_test_label0']):>8}")
+    return results
 
 
-def run_train(model_type: str, model, dataloader, args, device: torch.device):
-    print(f"Starting {model_type} training for {args.epochs} epochs...")
-    if model_type == "mdrad":
-        train_mdrad(model, dataloader, args.epochs, device, alpha_corr=args.alpha_corr, beta_disc=args.beta_disc)
-    elif model_type == "mscvae":
-        train_mscvae(model, dataloader, args.epochs, device)
-    elif model_type == "tcad":
-        train_tcad(model, dataloader, args.epochs, device)
-
-
-def run_eval(model_type: str, model, dataloader, args, device: torch.device):
-    print(f"Running {model_type} evaluation...")
-    if model_type == "mdrad":
-        pred_labels, scores, thr_warn, thr_danger = evaluate_mdrad(
-            model, dataloader, device, alpha_corr=args.alpha_corr, beta_disc=args.beta_disc,
-        )
-    elif model_type == "mscvae":
-        pred_labels, scores, thr_warn, thr_danger = evaluate_mscvae(model, dataloader, device)
-    elif model_type == "tcad":
-        pred_labels, scores, thr_warn, thr_danger = evaluate_tcad(model, dataloader, device)
-
-    normal_count = int(np.sum(pred_labels == 0))
-    warning_count = int(np.sum(pred_labels == 1))
-    danger_count = int(np.sum(pred_labels == 2))
-
-    print("Anomaly score thresholds (GMM):")
-    print(f"  - Warning (decision boundary): {thr_warn:.6f}")
-    print(f"  - Danger (anomaly mean):       {thr_danger:.6f}")
-    print(f"Total sequences: {len(scores)}")
-    print(f"  - Normal: {normal_count} ({100 * normal_count / len(scores):.2f}%)")
-    print(f"  - Warning: {warning_count} ({100 * warning_count / len(scores):.2f}%)")
-    print(f"  - Danger:  {danger_count} ({100 * danger_count / len(scores):.2f}%)")
-
-    return pred_labels, scores, thr_warn, thr_danger
+def aggregate(all_results: list[dict]) -> dict:
+    keys = ("recall_label_points", "runs_detected", "mean_lead_time_min", "far_test_label0",
+            "far_before_degradation", "far_degradation_window", "n_alarms_test")
+    summary = {}
+    for name in all_results[0]:
+        if name.startswith("_"):
+            continue
+        summary[name] = {}
+        for k in keys:
+            vals = [r[name][k] for r in all_results if r[name][k] is not None]
+            summary[name][k] = ({"mean": float(np.mean(vals)), "std": float(np.std(vals)), "n": len(vals)}
+                                if vals else None)
+    return summary
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MDR-AD: Train/Evaluate anomaly detection models")
+    cfg = parse_config()
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
+    print(f"device={device}")
 
-    # === Shared arguments ===
-    parser.add_argument("--model", type=str, default="mdrad", choices=["mdrad", "mscvae", "tcad"],
-                        help="Model type (default: mdrad)")
-    parser.add_argument("--mode", type=str, default="all", choices=["train", "eval", "all"],
-                        help="Run mode: train / eval / all (default: all)")
-    parser.add_argument("--data-path", type=str, default=_default_data_path(),
-                        help="CSV data path (default: ../data/sensor_data_rms2_fixed.csv)")
-    parser.add_argument("--seq-len", type=int, default=50, help="Sequence length (default: 50)")
-    parser.add_argument("--stride", type=int, default=1, help="Sliding window stride (default: 1)")
-    parser.add_argument("--batch-size", type=int, default=64, help="Batch size (default: 64)")
-    parser.add_argument("--epochs", type=int, default=100, help="Number of epochs (default: 100)")
-    parser.add_argument("--model-path", type=str, default=None,
-                        help="Model save/load path (default: model/saved/{model}_model.pt)")
+    # ---- 3.2-3.3 ----
+    data = load_pump_csv(cfg.data_path, cfg.split, cfg.label_last)
+    train_mask = data.seg == SEG_TRAIN
+    scaler = GroupRobustScaler().fit(data.x, data.group, train_mask)
+    xbar = scaler.transform(data.x, data.group)
+    adj, R = correlation_adjacency(xbar, train_mask, cfg.corr_threshold)
+    isolated = [c for c, row in zip(data.channels, adj) if not row.any()]
+    print(f"channels={data.channels}")
+    print(f"runs={ {k: e - s for k, (s, e) in data.run_bounds.items()} }, positives={int(data.label.sum())}")
+    print(f"graph edges={int(adj.sum()) // 2}, isolated nodes={isolated}")
 
-    # === MDRAD / TCAD shared hyperparams ===
-    parser.add_argument("--d-model", type=int, default=128, help="Latent dimension (d_model) (default: 128)")
-    parser.add_argument("--transformer-layers", type=int, default=3, help="Transformer encoder layers (default: 3)")
-    parser.add_argument("--nhead", type=int, default=4, help="Transformer heads (default: 4)")
+    os.makedirs(cfg.out_dir, exist_ok=True)
+    with open(os.path.join(cfg.out_dir, "setup.json"), "w") as fh:
+        json.dump({"config": dataclasses.asdict(cfg), "channels": data.channels,
+                   "corr": np.round(R, 3).tolist(), "adj": adj.astype(int).tolist(),
+                   "scaler": {k: v.tolist() for k, v in scaler.state().items()}}, fh, indent=1)
 
-    # === MDRAD-specific ===
-    parser.add_argument("--alpha-corr", type=float, default=1.0, help="MDRAD correlation recon weight (default: 1.0)")
-    parser.add_argument("--beta-disc", type=float, default=0.1, help="MDRAD latent discrepancy weight (default: 0.1)")
+    all_results = [run_seed(s, cfg, data, xbar, adj, device) for s in cfg.seeds]
+    summary = aggregate(all_results)
+    with open(os.path.join(cfg.out_dir, "summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=1)
 
-    # === MSCVAE-specific ===
-    parser.add_argument("--latent-dim", type=int, default=64, help="MSCVAE latent dimension (default: 64)")
-    parser.add_argument("--lstm-hidden", type=int, default=64, help="MSCVAE ConvLSTM hidden dim (default: 64)")
+    def ms(d, nd=3):
+        return "-" if d is None else f"{d['mean']:.{nd}f}+-{d['std']:.{nd}f}"
 
-    args = parser.parse_args()
-
-    # Default model path
-    if args.model_path is None:
-        os.makedirs("model/saved", exist_ok=True)
-        args.model_path = f"model/saved/{args.model}_model.pt"
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Model: {args.model}, Mode: {args.mode}, Device: {device}")
-
-    # --- Dataset ---
-    dataset = SensorSequenceDataset(
-        csv_path=args.data_path,
-        seq_len=args.seq_len,
-        stride=args.stride,
-        normalize=True,
-    )
-    input_dim = dataset.input_dim
-    print(f"Dataset: {len(dataset)} sequences, seq_len={args.seq_len}, input_dim={input_dim}")
-
-    # ========== TRAIN ==========
-    if args.mode in ("train", "all"):
-        dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
-        model = build_model(args.model, args, input_dim).to(device)
-        run_train(args.model, model, dataloader, args, device)
-
-        config = get_model_config(args.model, args, input_dim)
-        torch.save({"model_state_dict": model.state_dict(), **config}, args.model_path)
-        print(f"Saved trained model to {args.model_path}")
-
-    # ========== EVAL ==========
-    if args.mode in ("eval", "all"):
-        if not os.path.exists(args.model_path):
-            raise FileNotFoundError(f"Checkpoint not found: {args.model_path}")
-
-        checkpoint = torch.load(args.model_path, map_location=device)
-        ckpt_type = checkpoint.get("model_type", args.model)
-        if ckpt_type != args.model:
-            print(f"[Warning] checkpoint model_type={ckpt_type}, but --model={args.model}")
-
-        model = load_model_from_checkpoint(ckpt_type, checkpoint, device)
-
-        # For eval, we don't shuffle
-        dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
-        pred_labels, scores, thr_warn, thr_danger = run_eval(args.model, model, dataloader, args, device)
-
-        # Visualization
-        raw = np.loadtxt(args.data_path, delimiter=",", skiprows=1)
-        key_column = raw[:, 0]
-        plot_anomaly_scores(
-            scores=scores,
-            key_column=key_column,
-            seq_starts=dataset._indices,
-            seq_len=args.seq_len,
-            model_name=args.model,
-            save_dir="src/img",
-            threshold_warn=thr_warn,
-            threshold_danger=thr_danger,
-        )
-        plot_early_detection(
-            scores=scores,
-            key_column=key_column,
-            seq_starts=dataset._indices,
-            seq_len=args.seq_len,
-            model_name=args.model,
-            save_dir="src/img",
-            threshold_warn=thr_warn,
-            threshold_danger=thr_danger,
-        )
+    print(f"\n=== summary over seeds {cfg.seeds} ===")
+    print(f"{'method':<16}{'recall':>16}{'runs det.':>14}{'lead(min)':>16}{'FAR':>16}")
+    for name, r in summary.items():
+        print(f"{name:<16}{ms(r['recall_label_points']):>16}{ms(r['runs_detected'], 1):>14}"
+              f"{ms(r['mean_lead_time_min'], 1):>16}{ms(r['far_test_label0']):>16}")
+    print(f"saved -> {os.path.join(cfg.out_dir, 'summary.json')}")
 
 
 if __name__ == "__main__":

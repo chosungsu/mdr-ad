@@ -1,63 +1,72 @@
-import io
-from typing import Optional
+"""Sliding windows that never cross run boundaries.
+
+An *anchor* t is the last index of the window X_t = [x_{t-T+1}, ..., x_t].
+Each anchor also carries
+  * x_prev = x_{t-T}  -> target of the backward head (the point just before the window,
+                          so the target is not part of the input)
+  * x_next = x_{t+1}  -> target of the forward head (absent at the last point of a run)
+"""
+from __future__ import annotations
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from data.preprocess import PumpData, SEG_TRAIN, SEG_VAL
 
-class SensorSequenceDataset(Dataset):
-    """
-    - 첫 번째 컬럼(key)은 제외하고 나머지 수치 컬럼만 사용합니다.
-    - 기본적으로 전체 데이터를 채널별 z-score 정규화합니다.
-    """
 
-    def __init__(
-        self,
-        csv_path: str,
-        seq_len: int,
-        stride: int = 1,
-        normalize: bool = True,
-    ) -> None:
-        super().__init__()
-        raw = self._load_csv(csv_path)  # (N, 1+dim)
-        features = raw[:, 1:].astype(np.float32)
+def all_anchors(data: PumpData, T: int) -> np.ndarray:
+    """Every t with t - T >= run start (so that x_{t-T} exists)."""
+    out = []
+    for s, e in data.run_bounds.values():
+        out.extend(range(s + T, e))
+    return np.asarray(out, dtype=int)
 
-        self.mean: Optional[np.ndarray]
-        self.std: Optional[np.ndarray]
-        if normalize:
-            mean = features.mean(axis=0, keepdims=True)
-            std = features.std(axis=0, keepdims=True) + 1e-6
-            features = (features - mean) / std
-            self.mean = mean
-            self.std = std
-        else:
-            self.mean = None
-            self.std = None
 
-        self.seq_len = int(seq_len)
-        self.stride = int(stride)
-        self.input_dim = int(features.shape[1])
+def has_next(data: PumpData, anchors: np.ndarray) -> np.ndarray:
+    nxt = np.minimum(anchors + 1, len(data.run) - 1)
+    return (anchors + 1 < len(data.run)) & (data.run[nxt] == data.run[anchors])
 
-        self._indices: list[int] = []
-        num_steps = int(features.shape[0])
-        for start in range(0, num_steps - self.seq_len + 1, self.stride):
-            self._indices.append(start)
 
-        self._features = features
+def train_anchors(data: PumpData, T: int) -> np.ndarray:
+    """Anchors whose whole support x_{t-T} .. x_{t+1} lies in the train segment."""
+    a = all_anchors(data, T)
+    a = a[has_next(data, a)]
+    ok = np.ones(len(a), dtype=bool)
+    for off in range(-T, 2):
+        ok &= data.seg[a + off] == SEG_TRAIN
+    return a[ok]
+
+
+def val_anchors(data: PumpData, T: int) -> np.ndarray:
+    """Anchors with x_t and x_{t+1} in the validation segment (history may come from train)."""
+    a = all_anchors(data, T)
+    a = a[has_next(data, a)]
+    return a[(data.seg[a] == SEG_VAL) & (data.seg[a + 1] == SEG_VAL)]
+
+
+def windows(xbar: np.ndarray, anchors: np.ndarray, T: int) -> np.ndarray:
+    idx = anchors[:, None] + np.arange(-T + 1, 1)[None, :]
+    return xbar[idx]                                    # (A, T, D)
+
+
+class AnchorDataset(Dataset):
+    def __init__(self, data: PumpData, xbar: np.ndarray, anchors: np.ndarray, T: int,
+                 s_stat: np.ndarray | None = None):
+        self.anchors = anchors
+        self.x = torch.from_numpy(windows(xbar, anchors, T))
+        self.x_prev = torch.from_numpy(xbar[anchors - T])
+        nxt_ok = has_next(data, anchors)
+        nxt = xbar[np.minimum(anchors + 1, len(xbar) - 1)].copy()
+        nxt[~nxt_ok] = 0.0
+        self.x_next = torch.from_numpy(nxt)
+        self.has_next = torch.from_numpy(nxt_ok.astype(np.float32))
+        s = np.zeros(len(anchors), np.float32) if s_stat is None else s_stat.astype(np.float32)
+        self.s_stat = torch.from_numpy(s)
 
     def __len__(self) -> int:
-        return len(self._indices)
+        return len(self.anchors)
 
-    def __getitem__(self, idx: int) -> torch.Tensor:
-        start = self._indices[idx]
-        end = start + self.seq_len
-        seq = self._features[start:end]  # (seq_len, input_dim)
-        return torch.from_numpy(seq)
-
-    @staticmethod
-    def _load_csv(csv_path: str) -> np.ndarray:
-        # 최소 통합 버전: 로컬 경로만 지원
-        # (필요하면 gs:// 지원을 나중에 다시 붙일 수 있음)
-        return np.loadtxt(csv_path, delimiter=",", skiprows=1)
-
+    def __getitem__(self, i: int) -> dict:
+        return {"x": self.x[i], "x_prev": self.x_prev[i], "x_next": self.x_next[i],
+                "has_next": self.has_next[i], "s_stat": self.s_stat[i]}
