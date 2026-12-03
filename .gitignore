@@ -4,3 +4,17 @@ data/*.csv
 # Python cache
 __pycache__/
 *.pyc
+
+# Experiment outputs
+results/
+checkpoints/
+results_run.log
+results_split50/
+checkpoints_split50/
+results_split50.log
+results_persist3.log
+results_split50_persist3.log
+
+# Local only
+paper/
+legacy/
