@@ -4,7 +4,7 @@
     python main.py --seeds 0 --epochs 20   # quick run
     python main.py --eval-only true        # re-evaluate saved checkpoints
     python main.py --run-mdrad false       # comparison models only
-    python main.py --mdrad-version v1      # the Section 3 model instead of MDRAD v2
+    python main.py --mdrad-version v1      # the Section 3 model instead of MDRAD v3
 """
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ from evaluation.protocol import evaluate_alarms
 from model.heads import Discriminator
 from model.mdrad import MDRAD
 from model.stat_branch import StatBranch
-from scoring.mdrad_v2 import mdrad_v2_scores
 from scoring.mdrad import mdrad_v3_scores
 from scoring.scorer import (DeepScorer, anchor_outputs, fuse, n_normal_excluded, normal_val_mask, scoring_times,
                             smooth_and_threshold)
@@ -69,9 +68,6 @@ def score_all(seed, cfg, data, xbar, adj, device, out_dir, tr_a, va_a, all_a):
     train_info, aux = {}, {}
     if cfg.run_mdrad and cfg.mdrad_version == "v3":
         times, candidates, aux, train_info = mdrad_v3_scores(seed, cfg, data, xbar, adj, device, out_dir)
-        s_stat = s_deep = None
-    elif cfg.run_mdrad and cfg.mdrad_version == "v2":
-        times, candidates, aux, train_info = mdrad_v2_scores(seed, cfg, data, xbar, adj, device, out_dir)
         s_stat = s_deep = None
     elif cfg.run_mdrad:
         times, s_stat, s_deep, candidates, train_info = mdrad_scores(seed, cfg, data, xbar, adj, device,

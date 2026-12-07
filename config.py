@@ -57,18 +57,14 @@ class Config:
     use_gat: bool = True                # False: no sensor and no time GAT (both), kept for older runs
     use_fb_heads: bool = True           # A6 (with use_distill False): no forward / backward heads
     use_distill: bool = True            # A7 False: no distillation head (loss)
-    use_bwd: bool = True                # False: no backward head (the v2 fast path sets this itself)
+    use_bwd: bool = True                # False: no backward head (the MDRAD fast path sets this itself)
 
-    # ---- MDRAD v3 (scoring/mdrad.py, revised v2): MemAAE slow path + v2 fast path, validation ranks
-    # ---- MDRAD v2 (scoring/mdrad_v2.py): slow path (M1) + fast path (M2) + cross-fitted ranks (M3)
-    mdrad_version: str = "v3"           # v3 | v2 | v1 (the Section 3 model: deep branch + IF/LOF branch)
+    # ---- MDRAD v3 (scoring/mdrad.py): MemAAE slow path + fast path (deep branch + LOF), validation ranks
+    mdrad_version: str = "v3"           # v3 | v1 (the Section 3 model: deep branch + IF/LOF branch)
     own_slow_mem_slots: int = 32        # v3 variant: own patch-wise slow path, memory-only decoder (chosen here)
     own_slow_epochs: int = 3000         # v3 variant: epoch cap of the own slow path (early stopping on val rec stops it first)
-    slow_window: int = 60               # M1 window (minutes); V8: 30 / 100
-    slow_patch: int = 10                # M1 patch = one ~10-min process cycle; V8: 5
-    slow_mem_slots: int = 10            # M1 normal prototypes (K-means initialised)
-    slow_use_memory: bool = True        # V7 False: no prototypes, slow score = window reconstruction error
-    crossfit_blocks: int = 4            # M3 time blocks of the training span left out in turn
+    slow_window: int = 60               # own slow path window (minutes)
+    slow_patch: int = 10                # own slow path patch = one ~10-min process cycle
 
     # ---- 3.7 Training objective ----
     beta_kl: float = 0.01
@@ -176,8 +172,8 @@ def parse_config(argv=None) -> Config:
         parser.error("--deep-baselines takes mad_gan tadgan mtad_gat mgadn memaae lstm_ed (or none)")
     if cfg.fusion not in ("rank", "linear"):
         parser.error("--fusion must be rank | linear")
-    if cfg.mdrad_version not in ("v1", "v2", "v3"):
-        parser.error("--mdrad-version must be v1 | v2 | v3")
+    if cfg.mdrad_version not in ("v1", "v3"):
+        parser.error("--mdrad-version must be v1 | v3")
     if cfg.deep_scale not in ("none", "val_minmax"):
         parser.error("--deep-scale must be none | val_minmax")
     return cfg

@@ -5,7 +5,8 @@ initialisation). Window-level outputs:
   proto[d]  squared distance of channel token d to its nearest prototype (latent deviation)
   rec[d]    mean squared reconstruction error of channel d over the whole window
 
-The window score is formed in scoring.mdrad_v2 (group-wise ranks of the two, averaged).
+The v2 window score (group-wise ranks of the two, averaged) was formed in scoring/mdrad_v2.py, now
+removed; scoring.mdrad uses SlowPathPatch below as its own-slow-path variant.
 """
 from __future__ import annotations
 

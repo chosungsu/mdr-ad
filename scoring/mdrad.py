@@ -1,6 +1,9 @@
 """MDRAD v3: MDRAD v2 revised after the score-property review of 2026-12-07.
 
-What changed against v2 (scoring/mdrad_v2.py) and why
+The v2 module (scoring/mdrad_v2.py: cross-fitted calibration, 60-min prototype slow path) was removed;
+the helpers this module still needs (fast path, ranks, slow-path anchors) now live here.
+
+What changed against v2 and why
   slow path   the MemAAE implementation (baselines/paper_models.py, window 32, the same checkpoint as
               the comparison model) replaces the v2 slow path. The v2 slow path did not carry the
               property it was built for: its decoder read the encoder output next to the memory
@@ -32,19 +35,50 @@ Methods written to scores.npz
 from __future__ import annotations
 
 import copy
+import dataclasses
 import os
 
 import numpy as np
 import torch
 from sklearn.cluster import KMeans
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
 from torch.utils.data import DataLoader, TensorDataset
 
 from baselines.deep_models import model_window, score_deep_baseline, train_deep_baseline, windows_ending_at
-from data.dataset import windows
-from data.preprocess import SEG_VAL
+from data.dataset import AnchorDataset, all_anchors, train_anchors, val_anchors, windows
+from data.preprocess import SEG_TRAIN, SEG_VAL, PumpData
+from model.heads import Discriminator
+from model.mdrad import MDRAD
 from model.slow_path import SlowPathPatch
-from scoring.mdrad_v2 import (fit_and_score, ref_rank, slow_anchors, slow_outputs, slow_train_anchors)
-from scoring.scorer import normal_val_mask, scoring_times
+from scoring.scorer import DeepScorer, anchor_outputs, normal_val_mask, scoring_times
+from training.trainer import train_mdrad
+
+
+# ---------------------------------------------------------------- slow-path windows (own slow path variant)
+def slow_anchors(data: PumpData, L: int) -> np.ndarray:
+    out = []
+    for s, e in data.run_bounds.values():
+        out.extend(range(s + L - 1, e))
+    return np.asarray(out, dtype=int)
+
+
+def slow_train_anchors(data: PumpData, L: int, held: np.ndarray) -> np.ndarray:
+    a = slow_anchors(data, L)
+    idx = a[:, None] + np.arange(-L + 1, 1)[None, :]
+    ok = (data.seg[idx] == SEG_TRAIN).all(1) & ~held[idx].any(1)
+    return a[ok]
+
+
+@torch.no_grad()
+def slow_outputs(model, xbar, anchors, L, device) -> dict:
+    model.eval()
+    proto, rec = [], []
+    for i in range(0, len(anchors), 256):
+        o = model(torch.from_numpy(windows(xbar, anchors[i:i + 256], L)).to(device))
+        proto.append(o["proto"].cpu().numpy())
+        rec.append(o["rec"].cpu().numpy())
+    return {"proto": np.concatenate(proto), "rec": np.concatenate(rec)}
 
 
 # ---------------------------------------------------------------- comparison-model checkpoints
@@ -138,23 +172,87 @@ def own_slow_scores(model, cfg, data, xbar, times, device):
     return out
 
 
-# ---------------------------------------------------------------- fast path (v2 M2, full training segment)
+# ---------------------------------------------------------------- fast path (full training segment)
+def fast_cfg(cfg):
+    """The v1 deep branch without memory, backward / distillation heads and adversarial loss."""
+    return dataclasses.replace(cfg, use_memory=False, use_distill=False, use_bwd=False, lambda_adv=0.0)
+
+
+def build_fast(cfg, D, adj):
+    c = fast_cfg(cfg)
+    adj_t = None if adj is None else torch.from_numpy(adj)
+    return MDRAD(T=c.window, D=D, hidden=c.hidden, attn_heads=c.attn_heads, adj=adj_t,
+                 mem_slots=c.mem_slots, mem_temperature=c.mem_temperature, vae_latent=c.vae_latent,
+                 head_hidden=c.head_hidden, dropout=c.dropout, temporal_gat=c.temporal_gat,
+                 temporal_gat_width=c.temporal_gat_width, use_memory=False, use_gat=c.use_gat,
+                 use_spatial_gat=c.use_spatial_gat)
+
+
+def fit_lof(xbar, data, mask, k):
+    return {int(g): LocalOutlierFactor(n_neighbors=k, novelty=True).fit(xbar[mask & (data.group == g)])
+            for g in np.unique(data.group)}
+
+
+def score_lof(models, xbar, data, times):
+    out = np.empty(len(times))
+    grp = data.group[times]
+    for g, m in models.items():
+        out[grp == g] = -m.score_samples(xbar[times[grp == g]])
+    return out
+
+
+def train_fast(cfg, data, xbar, adj, device, seed, times, log):
+    """Deep branch, group-wise LOF and (variant only) Isolation Forest trained on the whole training
+    segment; raw scores at `times`."""
+    T = cfg.window
+    tr_a, va_a = train_anchors(data, T), val_anchors(data, T)
+    fast = build_fast(cfg, data.n_channels, adj).to(device)
+    disc = Discriminator(T, data.n_channels).to(device)
+    log(f"  [fast] {len(tr_a)} training windows of {T} min")
+    tl = DataLoader(AnchorDataset(data, xbar, tr_a, T), batch_size=cfg.batch_size, shuffle=True,
+                    drop_last=len(tr_a) > cfg.batch_size)
+    vl = DataLoader(AnchorDataset(data, xbar, va_a, T), batch_size=256)
+    ti = train_mdrad(fast, disc, tl, vl, fast_cfg(cfg), device, log=lambda s: None)
+    log(f"    fast deep: best epoch {ti['best_epoch']}, val {ti['best_val']:.4f}")
+    all_a = all_anchors(data, T)
+    normal = lambda t: normal_val_mask(t, data, cfg.normal_exclude_last, cfg.normal_exclude_first)
+    t_deep, s_deep, _, _ = DeepScorer(cfg.deep_scale, ("rec", "fwd"), normal).fit_transform(
+        data, xbar, T, anchor_outputs(fast, data, xbar, all_a, T, device), all_a)
+    assert np.array_equal(t_deep, times)
+    out = {"deep": s_deep,
+           "lof": score_lof(fit_lof(xbar, data, data.seg == SEG_TRAIN, cfg.lof_neighbors), xbar, data, times)}
+    w_tr = windows(xbar, tr_a, T).reshape(len(tr_a), -1)
+    iso = IsolationForest(n_estimators=cfg.if_trees, max_samples=min(cfg.if_max_samples, len(w_tr)),
+                          random_state=seed).fit(w_tr)
+    out["iforest"] = -iso.score_samples(windows(xbar, times, T).reshape(len(times), -1))
+    return out, {"epoch": ti["best_epoch"], "val": ti["best_val"]}
+
+
 def fast_scores(cfg, data, xbar, adj, device, seed, times, log):
-    """deep / lof / iforest of the v2 fast path trained on the whole training segment. The v2 cache
-    holds exactly these (its `full_*` arrays), so it is reused when present."""
+    """deep / lof / iforest of the fast path. A legacy v2 cache (`mdrad_v2_split*.npz`, its `full_*`
+    arrays) holds exactly these and is reused when present; otherwise the fast path is trained here."""
     tag = "-".join(f"{round(r * 100)}" for r in cfg.split)
     v2 = os.path.join(cfg.ckpt_dir, f"mdrad_v2_split{tag}_seed{seed}.npz")
     if os.path.exists(v2):
         z = np.load(v2, allow_pickle=True)
-        log(f"  [fast] v2 full-model scores from {v2}")
+        log(f"  [fast] legacy v2 full-model scores from {v2}")
         return {k: z["full_" + k] for k in ("deep", "lof", "iforest")}, z["info"].item()["full"]["fast"]
-    # no v2 cache: train the fast path alone (fit_and_score also fits a v2 slow path; discarded)
-    out, info, _ = fit_and_score(cfg, data, xbar, adj, device, seed, times,
-                                 np.zeros(len(data.run), dtype=bool), log, "fast")
-    return {k: out[k] for k in ("deep", "lof", "iforest")}, info["fast"]
+    return train_fast(cfg, data, xbar, adj, device, seed, times, log)
 
 
 # ---------------------------------------------------------------- ranks, fusion, HI
+def ref_rank(score, times, data, ref, by_group=True):
+    """Empirical CDF of the score among the reference minutes of the same group (0 where undefined)."""
+    grp = data.group[times] if by_group else np.zeros(len(times), dtype=int)
+    out = np.zeros(len(score))
+    ok = np.isfinite(score)
+    for g in np.unique(grp):
+        r = np.sort(score[ref & ok & (grp == g)])
+        m = (grp == g) & ok
+        out[m] = np.searchsorted(r, score[m], side="right") / len(r)
+    return out
+
+
 def robust_standardise(score, times, data, ref):
     """(score - median) / IQR of the reference minutes of the same group; per column for 2-D scores."""
     out = np.full(score.shape, np.nan)
