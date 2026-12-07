@@ -18,3 +18,6 @@ results_split50_persist3.log
 # Local only
 paper/
 legacy/
+results_*/
+checkpoints_*/
+*.log

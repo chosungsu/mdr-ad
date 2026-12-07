@@ -3,6 +3,8 @@
     python main.py                         # 5 seeds, train + evaluate
     python main.py --seeds 0 --epochs 20   # quick run
     python main.py --eval-only true        # re-evaluate saved checkpoints
+    python main.py --run-mdrad false       # comparison models only
+    python main.py --mdrad-version v1      # the Section 3 model instead of MDRAD v2
 """
 from __future__ import annotations
 
@@ -16,17 +18,22 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from baselines.rule_threshold import rule_score
+from baselines.deep_models import model_window, score_deep_baseline, train_deep_baseline
+from baselines.hotelling import HotellingT2
+from baselines.lof import LOFBaseline
 from config import Config, parse_config
 from data.dataset import AnchorDataset, all_anchors, train_anchors, val_anchors, windows
 from data.preprocess import (SEG_TRAIN, GroupRobustScaler, correlation_adjacency,
                              load_pump_csv)
-from evaluation.plots import plot_runs
+from evaluation.plots import METHOD_LABELS, plot_runs, plot_timeline
 from evaluation.protocol import evaluate_alarms
 from model.heads import Discriminator
 from model.mdrad import MDRAD
 from model.stat_branch import StatBranch
-from scoring.scorer import DeepScorer, anchor_outputs, combine, smooth_and_threshold
+from scoring.mdrad_v2 import mdrad_v2_scores
+from scoring.mdrad import mdrad_v3_scores
+from scoring.scorer import (DeepScorer, anchor_outputs, fuse, n_normal_excluded, normal_val_mask, scoring_times,
+                            smooth_and_threshold)
 from training.trainer import train_mdrad
 
 
@@ -41,30 +48,59 @@ def build_model(cfg: Config, D: int, adj: np.ndarray | None):
     adj_t = None if adj is None else torch.from_numpy(adj)
     model = MDRAD(T=cfg.window, D=D, hidden=cfg.hidden, attn_heads=cfg.attn_heads, adj=adj_t,
                   mem_slots=cfg.mem_slots, mem_temperature=cfg.mem_temperature,
-                  vae_latent=cfg.vae_latent, head_hidden=cfg.head_hidden, dropout=cfg.dropout)
+                  vae_latent=cfg.vae_latent, head_hidden=cfg.head_hidden, dropout=cfg.dropout,
+                  temporal_gat=cfg.temporal_gat, temporal_gat_width=cfg.temporal_gat_width,
+                  use_memory=cfg.use_memory, use_gat=cfg.use_gat,
+                  use_spatial_gat=cfg.use_spatial_gat)
     return model, Discriminator(cfg.window, D)
+
+
+def split_tag(cfg: Config) -> str:
+    return "-".join(f"{round(r * 100)}" for r in cfg.split)
 
 
 def _fmt(v, nd=3):
     return "-" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else str(v))
 
 
-def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
+def score_all(seed, cfg, data, xbar, adj, device, out_dir, tr_a, va_a, all_a):
+    """Scores of every method at the scoring times (MDRAD only if cfg.run_mdrad)."""
     T = cfg.window
-    set_seed(seed)
-    out_dir = os.path.join(cfg.out_dir, f"seed{seed}")
-    os.makedirs(out_dir, exist_ok=True)
+    train_info, aux = {}, {}
+    if cfg.run_mdrad and cfg.mdrad_version == "v3":
+        times, candidates, aux, train_info = mdrad_v3_scores(seed, cfg, data, xbar, adj, device, out_dir)
+        s_stat = s_deep = None
+    elif cfg.run_mdrad and cfg.mdrad_version == "v2":
+        times, candidates, aux, train_info = mdrad_v2_scores(seed, cfg, data, xbar, adj, device, out_dir)
+        s_stat = s_deep = None
+    elif cfg.run_mdrad:
+        times, s_stat, s_deep, candidates, train_info = mdrad_scores(seed, cfg, data, xbar, adj, device,
+                                                                     out_dir, tr_a, va_a, all_a)
+    else:                                                   # comparison models only
+        times, _ = scoring_times(data, T)
+        s_stat = s_deep = None
+        candidates = {}
+    i_cur = np.searchsorted(all_a, times)
+    w_all = windows(xbar, all_a, T)
+    # standalone IF baseline: same windows and normalisation as the statistical branch
+    base = StatBranch(cfg.if_trees, cfg.if_max_samples, cfg.ocsvm_nu, seed, ("iforest",))
+    s_if = base.fit(windows(xbar, tr_a, T)).normalised(w_all, clip=cfg.stat_clip)["iforest"][i_cur]
+    s_lof = LOFBaseline(cfg.lof_neighbors).fit(xbar, data).score(xbar, data, times)
+    s_t2 = HotellingT2().fit(xbar, data).score(xbar, data, times)
+    candidates.update({"hotelling_t2": s_t2, "lof": s_lof, "iforest": s_if})
+    return times, s_stat, s_deep, s_if, s_lof, s_t2, candidates, train_info, aux
+
+
+def mdrad_scores(seed, cfg, data, xbar, adj, device, out_dir, tr_a, va_a, all_a):
+    T = cfg.window
+    tag = split_tag(cfg)
+    ckpt_path = os.path.join(cfg.ckpt_dir, f"mdrad_split{tag}_seed{seed}.pt")
+    stat_path = os.path.join(cfg.ckpt_dir, f"stat_split{tag}_seed{seed}.pkl")
     os.makedirs(cfg.ckpt_dir, exist_ok=True)
-    ckpt_path = os.path.join(cfg.ckpt_dir, f"mdrad_seed{seed}.pt")
-    stat_path = os.path.join(cfg.ckpt_dir, f"stat_seed{seed}.pkl")
-
-    tr_a, va_a, all_a = train_anchors(data, T), val_anchors(data, T), all_anchors(data, T)
-    print(f"[seed {seed}] anchors: train={len(tr_a)} val={len(va_a)} all={len(all_a)}")
-
     model, disc = build_model(cfg, data.n_channels, adj)
     model, disc = model.to(device), disc.to(device)
 
-    if cfg.eval_only:
+    if cfg.eval_only or (cfg.reuse_ckpt and os.path.exists(ckpt_path) and os.path.exists(stat_path)):
         with open(stat_path, "rb") as fh:
             stat = pickle.load(fh)
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -73,7 +109,8 @@ def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
         train_info = ck.get("train_info", {})
     else:
         # ---- 3.5 statistical branch (also the distillation target) ----
-        stat = StatBranch(cfg.if_trees, cfg.if_max_samples, cfg.ocsvm_nu, seed).fit(windows(xbar, tr_a, T))
+        stat = StatBranch(cfg.if_trees, cfg.if_max_samples, cfg.ocsvm_nu, seed, cfg.stat_models,
+                          cfg.lof_neighbors).fit(windows(xbar, tr_a, T))
         s_tr = stat.score(windows(xbar, tr_a, T))
         s_va = stat.score(windows(xbar, va_a, T))
         train_loader = DataLoader(AnchorDataset(data, xbar, tr_a, T, s_tr), batch_size=cfg.batch_size,
@@ -91,26 +128,80 @@ def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
 
     # ---- 3.8 scoring ----
     outputs = anchor_outputs(model, data, xbar, all_a, T, device)
-    times, s_deep, _, i_cur = DeepScorer(cfg.deep_scale).fit_transform(data, xbar, T, outputs, all_a)
-    w_all = windows(xbar, all_a, T)
-    s_if_a, s_oc_a = stat.components(w_all)
-    s_if, s_oc = s_if_a[i_cur], s_oc_a[i_cur]
-    s_stat = 0.5 * (s_if + s_oc)
+    metrics = ("rec", "fwd", "bwd") if cfg.use_fb_heads else ("rec",)
+    normal = lambda t: normal_val_mask(t, data, cfg.normal_exclude_last, cfg.normal_exclude_first)
+    times, s_deep, _, i_cur = DeepScorer(cfg.deep_scale, metrics, normal).fit_transform(data, xbar, T, outputs, all_a)
+    s_stat = stat.score(windows(xbar, all_a, T), clip=cfg.stat_clip)[i_cur]
+    ex = (cfg.normal_exclude_last, cfg.normal_exclude_first)
+    candidates = {f"mdrad_a{a:g}": fuse(s_stat, s_deep, a, times, data, cfg.fusion, *ex) for a in cfg.alpha_sweep}
+    for f in cfg.fusion_ablations:                          # A3 / A4 from the same run
+        if f != "none":
+            candidates[f"mdrad_{f}_a{cfg.alpha:g}"] = fuse(s_stat, s_deep, cfg.alpha, times, data, f, *ex)
+    return times, s_stat, s_deep, candidates, train_info
 
-    candidates = {f"mdrad_a{a:g}": combine(s_stat, s_deep, a) for a in cfg.alpha_sweep}
-    candidates.update({"rule_threshold": rule_score(xbar, times), "iforest": s_if, "ocsvm": s_oc})
 
+def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
+    T = cfg.window
+    set_seed(seed)
+    out_dir = os.path.join(cfg.out_dir, f"seed{seed}")
+    os.makedirs(out_dir, exist_ok=True)
+    tr_a, va_a, all_a = train_anchors(data, T), val_anchors(data, T), all_anchors(data, T)
+    print(f"[seed {seed}] anchors: train={len(tr_a)} val={len(va_a)} all={len(all_a)}")
+    times, s_stat, s_deep, s_if, s_lof, s_t2, candidates, train_info, aux = score_all(
+        seed, cfg, data, xbar, adj, device, out_dir, tr_a, va_a, all_a)
+
+    # ---- deep comparison models (trained once per seed, cached in ckpt_dir) ----
+    deep_info = {}
+    for name in [m for m in cfg.deep_baselines if m != "none"]:
+        os.makedirs(cfg.dl_ckpt_dir, exist_ok=True)
+        path = os.path.join(cfg.dl_ckpt_dir, f"{name}_w{model_window(name)}_split{split_tag(cfg)}_seed{seed}.pt")
+        if os.path.exists(path):
+            dm = torch.load(path, map_location=device, weights_only=False)
+        else:
+            dm, deep_info[name] = train_deep_baseline(name, xbar, data, cfg.dl_window, seed, device,
+                                                      cfg.dl_epochs, cfg.dl_patience)
+            torch.save(dm, path)
+        candidates[name] = score_deep_baseline(dm, xbar, data, times, None, device, seed=seed)
+
+    mdrad_key = f"mdrad_a{cfg.alpha:g}"
+    timeline_methods = {"hotelling_t2": "hotelling_t2", "lof": "lof", "iforest": "isolation_forest",
+                        mdrad_key: "mdrad",
+                        **{m: m for m in cfg.deep_baselines if m != "none"}}
+    tag = split_tag(cfg)
     results = {}
     for name, score in candidates.items():
+        persist = cfg.long_persist if name in cfg.long_persist_methods else cfg.alarm_persist
         sm, thr = smooth_and_threshold(score, times, data, cfg.smooth, cfg.threshold_q)
         results[name] = evaluate_alarms(times, sm, thr, data, cfg.label_last, cfg.degradation_window,
-                                        cfg.alarm_persist)
-        if name == f"mdrad_a{cfg.alpha:g}" or name == "rule_threshold":
+                                        persist)
+        results[name]["alarm_persist"] = persist
+        for q in cfg.lead_qs:        # lead time at fixed validation false-alarm budgets
+            sm_q, thr_q = smooth_and_threshold(score, times, data, cfg.smooth, q)
+            # method's own alert rule (no suffix) and every method under both rules (_p3, _p10)
+            for p, suffix in ((persist, ""), (3, "_p3"), (10, "_p10")):
+                r_q = evaluate_alarms(times, sm_q, thr_q, data, cfg.label_last, cfg.degradation_window, p)
+                results[name][f"lead_q{q:g}{suffix}"] = r_q["mean_lead_time_min"]
+                results[name][f"runs_q{q:g}{suffix}"] = r_q["runs_detected"]
+                results[name][f"lead_runs_q{q:g}{suffix}"] = {k: v["lead_time_min"]
+                                                              for k, v in r_q["per_run"].items()}
+        if name == mdrad_key or name == "lof":
             plot_runs(times, sm, thr, data, results[name], f"{name} — seed {seed}",
                       os.path.join(out_dir, f"{name}_runs.png"))
-    np.savez(os.path.join(out_dir, "scores.npz"), times=times, s_stat=s_stat, s_deep=s_deep,
-             s_if=s_if, s_ocsvm=s_oc, rule=candidates["rule_threshold"])
+        if name in timeline_methods and cfg.fig_dir and seed == cfg.seeds[0]:
+            _, thr_warn = smooth_and_threshold(score, times, data, cfg.smooth, cfg.warn_q)
+            short = timeline_methods[name]
+            label = METHOD_LABELS["mdrad" if short == "mdrad" else name]
+            if short == "mdrad":
+                label += f" (alpha={cfg.alpha:g})"
+            fname = f"timeline_split{tag}_seed{seed}_{short}.png"
+            plot_timeline(times, sm, thr_warn, thr, data, results[name],
+                          f"{label} — split {tag}, seed {seed}", os.path.join(cfg.fig_dir, fname))
+            print(f"[fig] {os.path.join(cfg.fig_dir, fname)}")
+    mdrad_arrays = {} if s_stat is None else {"s_stat": s_stat, "s_deep": s_deep}
+    # every method's raw score (input of evaluation/far_curve.py) + MDRAD's two branches
+    np.savez(os.path.join(out_dir, "scores.npz"), times=times, **mdrad_arrays, **aux, **candidates)
     results["_train"] = {k: v for k, v in train_info.items() if k != "history"}
+    results["_train_deep"] = deep_info
     with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
         json.dump(results, fh, indent=1)
 
@@ -125,8 +216,10 @@ def run_seed(seed: int, cfg: Config, data, xbar, adj, device) -> dict:
 
 
 def aggregate(all_results: list[dict]) -> dict:
-    keys = ("recall_label_points", "runs_detected", "mean_lead_time_min", "far_test_label0",
-            "far_before_degradation", "far_degradation_window", "n_alarms_test")
+    keys = ["recall_label_points", "runs_detected", "mean_lead_time_min", "far_test_label0",
+            "far_before_degradation", "far_degradation_window", "n_alarms_test",
+            "coverage_after_first", "f1_point", "f1_point_adjusted"]
+    keys += [k for k in all_results[0][next(iter(all_results[0]))] if k.startswith(("lead_q", "runs_q"))]
     summary = {}
     for name in all_results[0]:
         if name.startswith("_"):
@@ -146,6 +239,12 @@ def main():
 
     # ---- 3.2-3.3 ----
     data = load_pump_csv(cfg.data_path, cfg.split, cfg.label_last)
+    # normal-data rule: the last normal_exclude_last minutes of each run are never train / validation
+    # data. The comparison models use the train / validation segments as they are, so stop if the split
+    # would put such minutes there.
+    n_ex = n_normal_excluded(data, cfg.normal_exclude_last)
+    if n_ex:
+        raise ValueError(f"{n_ex} train/validation minutes fall in the last {cfg.normal_exclude_last} min of a run")
     train_mask = data.seg == SEG_TRAIN
     scaler = GroupRobustScaler().fit(data.x, data.group, train_mask)
     xbar = scaler.transform(data.x, data.group)
