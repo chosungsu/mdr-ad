@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from data.dataset import AnchorDataset, all_anchors
-from data.preprocess import PumpData, SEG_VAL
+from data.preprocess import PumpData, SEG_TEST, SEG_VAL
 
 METRICS = ("rec", "fwd", "bwd")
 
@@ -50,13 +50,28 @@ def time_errors(data: PumpData, xbar: np.ndarray, T: int, outputs: dict, anchors
     return times, errs, i_cur
 
 
+def scoring_times(data: PumpData, T: int) -> tuple[np.ndarray, np.ndarray]:
+    """The scoring times of time_errors (t with anchors t and t-1) and their index in all_anchors,
+    without a model."""
+    times, i_cur, offset = [], [], 0
+    for s, e in data.run_bounds.values():
+        for t in range(s + T + 1, e):
+            times.append(t)
+            i_cur.append(offset + (t - s - T))
+        offset += e - s - T
+    return np.asarray(times), np.asarray(i_cur)
+
+
 class ErrorStandardizer:
     """Eq. (18): per metric m, group g, channel d -> (e - median) / IQR on validation times."""
+
+    def __init__(self, metrics=METRICS):
+        self.metrics = tuple(metrics)
 
     def fit(self, errs: dict, group: np.ndarray, val_mask: np.ndarray) -> "ErrorStandardizer":
         self.med, self.iqr = {}, {}
         n_groups = int(group.max()) + 1
-        for m in METRICS:
+        for m in self.metrics:
             D = errs[m].shape[1]
             self.med[m] = np.zeros((n_groups, D))
             self.iqr[m] = np.ones((n_groups, D))
@@ -70,7 +85,7 @@ class ErrorStandardizer:
         return self
 
     def transform(self, errs: dict, group: np.ndarray) -> np.ndarray:
-        return sum((errs[m] - self.med[m][group]) / self.iqr[m][group] for m in METRICS)
+        return sum((errs[m] - self.med[m][group]) / self.iqr[m][group] for m in self.metrics)
 
 
 def causal_moving_average(s: np.ndarray, run: np.ndarray, k: int) -> np.ndarray:
@@ -95,14 +110,16 @@ def smooth_and_threshold(score: np.ndarray, times: np.ndarray, data: PumpData, k
 class DeepScorer:
     """Fits Eq. (18) on validation times and returns s_deep (Eq. 19) for all scoring times."""
 
-    def __init__(self, deep_scale: str = "none"):
+    def __init__(self, deep_scale: str = "none", metrics=METRICS, normal=None):
         self.deep_scale = deep_scale
+        self.metrics = tuple(metrics)
+        self.normal = normal                              # callable(times) -> validation-normal mask
 
     def fit_transform(self, data: PumpData, xbar: np.ndarray, T: int, outputs: dict, anchors: np.ndarray):
         times, errs, i_cur = time_errors(data, xbar, T, outputs, anchors)
         grp = data.group[times]
-        val = data.seg[times] == SEG_VAL
-        self.std = ErrorStandardizer().fit(errs, grp, val)
+        val = self.normal(times) if self.normal else data.seg[times] == SEG_VAL
+        self.std = ErrorStandardizer(self.metrics).fit(errs, grp, val)
         e_tilde = self.std.transform(errs, grp)          # (n, D)
         s_deep = e_tilde.max(axis=1)                     # Eq. (19)
         if self.deep_scale == "val_minmax":
@@ -115,4 +132,63 @@ def combine(s_stat: np.ndarray, s_deep: np.ndarray, alpha: float) -> np.ndarray:
     return alpha * s_stat + (1 - alpha) * s_deep         # Eq. (20)
 
 
-__all__ = ["anchor_outputs", "DeepScorer", "combine", "smooth_and_threshold", "all_anchors"]
+def normal_val_mask(times: np.ndarray, data: PumpData, exclude_last: int = 0, exclude_first: int = 0) -> np.ndarray:
+    """Validation-normal times: validation segment minus the last `exclude_last` minutes (possible
+    degradation) and the first `exclude_first` minutes (restart transient) of each run."""
+    b = np.array([data.run_bounds[int(r)] for r in data.run[times]])
+    return (data.seg[times] == SEG_VAL) & (times < b[:, 1] - exclude_last) & (times >= b[:, 0] + exclude_first)
+
+
+def n_normal_excluded(data: PumpData, exclude_last: int) -> int:
+    """Train / validation minutes that fall in the last `exclude_last` minutes of a run."""
+    n = 0
+    for s, e in data.run_bounds.values():
+        n += int((data.seg[max(s, e - exclude_last):e] != SEG_TEST).sum())
+    return n
+
+
+def val_percentile_rank(score: np.ndarray, times: np.ndarray, data: PumpData, by_group: bool = True,
+                        exclude_last: int = 0, exclude_first: int = 0) -> np.ndarray:
+    """Empirical CDF of the score among validation-normal times of the same group:
+    r_t = #{validation scores of group g <= s_t} / N_val,g, in [0, 1]. by_group=False: one reference
+    distribution over all groups (ablation A4)."""
+    grp = data.group[times] if by_group else np.zeros(len(times), dtype=int)
+    val = normal_val_mask(times, data, exclude_last, exclude_first)
+    out = np.empty(len(score))
+    for g in np.unique(grp):
+        ref = np.sort(score[val & (grp == g)])
+        m = grp == g
+        out[m] = np.searchsorted(ref, score[m], side="right") / len(ref)
+    return out
+
+
+def val_zscore(score: np.ndarray, times: np.ndarray, data: PumpData, exclude_last: int = 0,
+               exclude_first: int = 0) -> np.ndarray:
+    """(s - mean) / std with the validation-normal times of the same group (ablation A3)."""
+    grp = data.group[times]
+    val = normal_val_mask(times, data, exclude_last, exclude_first)
+    out = np.empty(len(score))
+    for g in np.unique(grp):
+        ref = score[val & (grp == g)]
+        out[grp == g] = (score[grp == g] - ref.mean()) / max(ref.std(), 1e-12)
+    return out
+
+
+def fuse(s_stat: np.ndarray, s_deep: np.ndarray, alpha: float, times: np.ndarray, data: PumpData,
+         method: str = "rank", exclude_last: int = 0, exclude_first: int = 0) -> np.ndarray:
+    """Eq. (20) on: raw scores ("linear"), group-wise validation percentile ranks ("rank", MDRAD),
+    group-wise validation z-scores ("zscore", A3), or ranks without groups ("rank_global", A4)."""
+    if method == "linear":
+        return combine(s_stat, s_deep, alpha)
+    if method == "zscore":
+        return combine(val_zscore(s_stat, times, data, exclude_last, exclude_first),
+                       val_zscore(s_deep, times, data, exclude_last, exclude_first), alpha)
+    if method not in ("rank", "rank_global"):
+        raise ValueError(method)
+    g = method == "rank"
+    return combine(val_percentile_rank(s_stat, times, data, g, exclude_last, exclude_first),
+                   val_percentile_rank(s_deep, times, data, g, exclude_last, exclude_first), alpha)
+
+
+__all__ = ["anchor_outputs", "DeepScorer", "combine", "fuse", "val_percentile_rank",
+           "smooth_and_threshold", "all_anchors"]

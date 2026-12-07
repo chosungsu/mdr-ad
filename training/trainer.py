@@ -6,7 +6,7 @@ import copy
 import torch
 from torch.utils.data import DataLoader
 
-from training.losses import TASKS, adv_loss, disc_loss, kl_loss, task_losses
+from training.losses import TASKS, active_tasks, adv_loss, disc_loss, kl_loss, task_losses
 from training.mgda import mgda_ub_weights
 
 
@@ -15,14 +15,14 @@ def _to(batch: dict, device) -> dict:
 
 
 @torch.no_grad()
-def validation_loss(model, loader: DataLoader, device) -> float:
-    """Unweighted sum of the four task losses on validation normal windows (early-stopping criterion)."""
+def validation_loss(model, loader: DataLoader, device, tasks=TASKS) -> float:
+    """Unweighted sum of the task losses on validation normal windows (early-stopping criterion)."""
     model.eval()
     total, n = 0.0, 0
     for batch in loader:
         batch = _to(batch, device)
         L = task_losses(model(batch["x"]), batch)
-        total += sum(L.values()).item() * len(batch["x"])
+        total += sum(L[k] for k in tasks).item() * len(batch["x"])
         n += len(batch["x"])
     return total / max(n, 1)
 
@@ -30,14 +30,15 @@ def validation_loss(model, loader: DataLoader, device) -> float:
 def train_mdrad(model, disc, train_loader: DataLoader, val_loader: DataLoader, cfg, device, log=print) -> dict:
     opt_g = torch.optim.Adam(model.parameters(), lr=cfg.lr_g)
     opt_d = torch.optim.Adam(disc.parameters(), lr=cfg.lr_d)
-    lam = torch.ones(len(TASKS), device=device)
+    tasks = active_tasks(cfg)
+    lam = torch.ones(len(tasks), device=device)
 
     best = {"val": float("inf"), "epoch": 0, "model": None, "disc": None}
     history = []
     for epoch in range(1, cfg.epochs + 1):
         model.train()
         disc.train()
-        sums = {k: 0.0 for k in (*TASKS, "kl", "ent", "adv", "dis")}
+        sums = {k: 0.0 for k in (*TASKS, "kl", "ent", "adv", "dis", "sparse")}
         n_batches = 0
         for bi, batch in enumerate(train_loader):
             batch = _to(batch, device)
@@ -46,7 +47,7 @@ def train_mdrad(model, disc, train_loader: DataLoader, val_loader: DataLoader, c
             if cfg.mgda and bi == 0:
                 out = model(batch["x"])
                 L = task_losses(out, batch)
-                lam = mgda_ub_weights([L[k] for k in TASKS], out["z"], cfg.mgda_norm)
+                lam = mgda_ub_weights([L[k] for k in tasks], out["z"], cfg.mgda_norm)
 
             out = model(batch["x"])
 
@@ -60,8 +61,10 @@ def train_mdrad(model, disc, train_loader: DataLoader, val_loader: DataLoader, c
             L = task_losses(out, batch)
             kl = kl_loss(out["mu"], out["logvar"])
             adv = adv_loss(disc(out["x_hat"]))
-            loss_g = (sum(lam[i] * L[k] for i, k in enumerate(TASKS))
-                      + cfg.beta_kl * kl + cfg.beta_ent * out["ent"] + cfg.lambda_adv * adv)
+            sparse = out["z"].abs().mean()                     # L1 sparsity on Z (after FuSAGNet)
+            loss_g = (sum(lam[i] * L[k] for i, k in enumerate(tasks))
+                      + cfg.beta_kl * kl + cfg.beta_ent * out["ent"] + cfg.lambda_adv * adv
+                      + cfg.beta_sparse * sparse)
             opt_g.zero_grad()
             loss_g.backward()
             opt_g.step()
@@ -72,9 +75,10 @@ def train_mdrad(model, disc, train_loader: DataLoader, val_loader: DataLoader, c
             sums["ent"] += out["ent"].item()
             sums["adv"] += adv.item()
             sums["dis"] += loss_d.item()
+            sums["sparse"] += sparse.item()
             n_batches += 1
 
-        val = validation_loss(model, val_loader, device)
+        val = validation_loss(model, val_loader, device, tasks)
         row = {k: v / max(n_batches, 1) for k, v in sums.items()}
         row.update({"epoch": epoch, "val": val, "lambda": [round(float(x), 4) for x in lam]})
         history.append(row)

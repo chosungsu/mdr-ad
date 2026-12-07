@@ -7,6 +7,14 @@ import torch.nn.functional as F
 TASKS = ("rec", "fwd", "bwd", "dist")
 
 
+def active_tasks(cfg) -> tuple[str, ...]:
+    """Tasks trained under the ablation switches (A7: no fwd / bwd, A8: no dist)."""
+    return tuple(k for k in TASKS
+                 if (k not in ("fwd", "bwd") or getattr(cfg, "use_fb_heads", True))
+                 and (k != "bwd" or getattr(cfg, "use_bwd", True))
+                 and (k != "dist" or getattr(cfg, "use_distill", True)))
+
+
 def _sq_l2(a: torch.Tensor, b: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     per = ((a - b) ** 2).flatten(1).sum(1)              # ||.||_2^2 per sample
     if weight is None:
